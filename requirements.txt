@@ -1,0 +1,12 @@
+sounddevice
+librosa
+numpy
+scikit-learn
+joblib
+fastapi
+uvicorn
+
+# Eğitim ve frekans analizi betikleri için
+pandas
+matplotlib
+scipy

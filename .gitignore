@@ -1,0 +1,6 @@
+*.wav
+urbanSound8K/
+
+# siren_test.py çalışınca otomatik oluşur
+kavsak_durum.db
+__pycache__/

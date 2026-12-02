@@ -1,0 +1,294 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Akıllı Şehir Planlama - Canlı Simülasyon</title>
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+    <style>
+        #map { width: 100%; height: 100vh; margin: 0; padding: 0; }
+        body { margin: 0; font-family: Arial, sans-serif; color: #1f2933; }
+
+        /* Sağdaki canlı veri penceresi */
+        #panel {
+            position: absolute; top: 12px; right: 12px; bottom: 12px; width: 330px;
+            z-index: 1000; overflow-y: auto; box-sizing: border-box; padding: 14px;
+            background: rgba(255, 255, 255, 0.96); border-radius: 10px;
+            box-shadow: 0 4px 18px rgba(0, 0, 0, 0.25); font-size: 13px;
+        }
+        #panel h2 { margin: 0 0 4px; font-size: 16px; }
+        #panel h3 { margin: 16px 0 6px; font-size: 13px; text-transform: uppercase; letter-spacing: .04em; color: #52606d; }
+        .mod { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: #52606d; }
+        .nokta { width: 8px; height: 8px; border-radius: 50%; background: #9aa5b1; }
+        .mod.canli .nokta { background: #2f9e44; }
+        .mod.demo .nokta { background: #f08c00; }
+
+        .kart { border: 1px solid #e4e7eb; border-left: 4px solid #2f9e44; border-radius: 8px; padding: 9px 10px; margin-top: 8px; }
+        .kart.aktif { border-left-color: #e03131; background: #fff5f5; }
+        .kart-ust { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+        .kart-ust b { font-size: 13px; }
+        .rozet { font-size: 11px; font-weight: bold; padding: 2px 7px; border-radius: 10px; color: #fff; background: #2f9e44; }
+        .kart.aktif .rozet { background: #e03131; }
+        .degerler { display: grid; grid-template-columns: auto 1fr; gap: 2px 10px; }
+        .degerler span:nth-child(odd) { color: #7b8794; }
+        .degerler span:nth-child(even) { text-align: right; font-variant-numeric: tabular-nums; }
+        .aciklama { margin-top: 6px; color: #3e4c59; font-style: italic; }
+
+        .kural { margin: 0; padding-left: 18px; color: #3e4c59; line-height: 1.5; }
+        #gecmis { list-style: none; margin: 0; padding: 0; }
+        #gecmis li { padding: 5px 0; border-bottom: 1px solid #f0f2f4; line-height: 1.35; }
+        #gecmis .zaman { color: #7b8794; font-variant-numeric: tabular-nums; }
+        #gecmis .tahliye { color: #e03131; font-weight: bold; }
+        #gecmis .normal { color: #2f9e44; font-weight: bold; }
+        .bos { color: #9aa5b1; }
+
+        @media (max-width: 700px) {
+            #panel { top: auto; left: 8px; right: 8px; bottom: 8px; width: auto; max-height: 45vh; }
+        }
+    </style>
+</head>
+<body>
+    <div id="map"></div>
+
+    <aside id="panel">
+        <h2>Canlı sensör verileri</h2>
+        <div id="mod" class="mod"><span class="nokta"></span><span id="mod-yazi">Bağlanıyor…</span></div>
+        <div id="kartlar"></div>
+
+        <h3>Işık neye göre yanıyor?</h3>
+        <!-- siren_test.py'deki SES_ESIGI, 400 Hz ve TAHLIYE_SURESI ile aynı olmalı -->
+        <ol class="kural">
+            <li>Ses şiddeti ≥ 0.015 mi?</li>
+            <li>Baskın frekans ≥ 400 Hz mi?</li>
+            <li>Yapay zeka modeli sesi "siren" mi sınıflandırdı?</li>
+            <li>Üçü de evetse ışık <b style="color:#e03131">kırmızı yanıp söner</b> (tahliye). Siren kesilse de koridor 15 sn açık kalır.</li>
+        </ol>
+
+        <h3>Durum değişiklikleri</h3>
+        <ul id="gecmis"><li class="bos">Henüz değişiklik yok</li></ul>
+    </aside>
+
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+    <script>
+        var map = L.map('map', { attributionControl: false }).setView([39.8200, 34.8000], 14);
+        L.control.attribution({ position: 'bottomleft' }).addTo(map);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            maxZoom: 19, attribution: '&copy; OpenStreetMap katkıcıları'
+        }).addTo(map);
+
+        var sensorKatmani;
+
+        // 1. Yolları Yükle
+        fetch('yollar.geojson')
+            .then(res => res.json())
+            .then(data => {
+                L.geoJson(data, {
+                    style: { color: "#e67e22", weight: 3, opacity: 0.7 }
+                }).addTo(map);
+            });
+
+        // 2. Binaları Yükle ve Tıklama Özelliği (Popup) Ekle
+        fetch('binalar.geojson')
+            .then(res => res.json())
+            .then(data => {
+                L.geoJson(data, {
+                    style: { fillColor: "#3498db", weight: 1, color: "#2980b9", fillOpacity: 0.5 },
+                    onEachFeature: function (feature, layer) {
+                        let popupContent = "<b>Bina Detayları:</b><br>";
+                        for (let key in feature.properties) {
+                            popupContent += `<b>${key}:</b> ${feature.properties[key]}<br>`;
+                        }
+                        layer.bindPopup(popupContent);
+                    }
+                }).addTo(map);
+            });
+
+        // 3. Sensörleri Yükle ve Canlı Güncelle
+        fetch('sensorler.geojson')
+            .then(res => res.json())
+            .then(data => {
+                sensorKatmani = L.geoJson(data, {
+                    pointToLayer: function (feature, latlng) {
+                        return L.circleMarker(latlng, {
+                            radius: 9,
+                            fillColor: "#2f9e44",
+                            color: "#000",
+                            weight: 1,
+                            fillOpacity: 0.9
+                        });
+                    },
+                    onEachFeature: function (feature, layer) {
+                        layer.bindPopup("<b>Sensör ID:</b> " + (feature.properties.Sensor_No || "Bilinmiyor"));
+                    }
+                }).addTo(map);
+
+                // Sensörler panelin altında kalmasın
+                const genis = window.innerWidth > 700;
+                map.fitBounds(sensorKatmani.getBounds(), {
+                    paddingTopLeft: [40, 40],
+                    paddingBottomRight: genis ? [370, 40] : [40, window.innerHeight * 0.45],
+                    maxZoom: 15
+                });
+
+                canliGuncelle();
+                setInterval(canliGuncelle, 3000);
+                setInterval(yanipSon, 500);
+            });
+
+        // --- Demo modu: API yoksa (GitHub Pages / Google Sites) örnek ölçümler üretilir ---
+        const KONUMLAR = { "1": "Kuzey Girişi", "2": "Doğu Girişi", "3": "Batı Girişi" };
+        const DIGER_SESLER = ["car_horn", "engine_idling", "street_music", "children_playing", "dog_bark"];
+        let demoAdim = 0;
+
+        function rastgele(a, b) { return a + Math.random() * (b - a); }
+        function simdi() { return new Date().toLocaleString("sv-SE").slice(0, 19); }
+
+        function demoOlcum() {   // siren olmayan sıradan bir ölçüm
+            const tur = Math.floor(Math.random() * 3);
+            if (tur === 0) {
+                const s = rastgele(0.002, 0.012);
+                return { ses_siddeti: s, baskin_frekans: null, tahmin: null,
+                         neden: `Ses eşiğin altında (${s.toFixed(3)} < 0.015)` };
+            }
+            if (tur === 1) {
+                const f = rastgele(80, 380);
+                return { ses_siddeti: rastgele(0.03, 0.1), baskin_frekans: f, tahmin: null,
+                         neden: `Baskın frekans düşük (${Math.round(f)} Hz < 400 Hz)` };
+            }
+            const t = DIGER_SESLER[Math.floor(Math.random() * DIGER_SESLER.length)];
+            return { ses_siddeti: rastgele(0.05, 0.2), baskin_frekans: rastgele(450, 1200), tahmin: t,
+                     neden: `Model '${t}' dedi → siren değil` };
+        }
+
+        function demoDurum() {
+            const adim = demoAdim++;
+            const aktifSensor = Math.floor(adim / 5) % 4;   // 0: hepsi normal, 1-3: o sensör tahliyede
+            const asama = adim % 5;                         // 0-2: siren duyuluyor, 3-4: siren kesildi
+            const sonuc = {};
+            for (const id of ["1", "2", "3"]) {
+                let o, aktif = false, kalan = 0, aciklama;
+                if (Number(id) === aktifSensor && asama <= 2) {
+                    o = { ses_siddeti: rastgele(0.25, 0.6), baskin_frekans: rastgele(700, 1600), tahmin: "siren" };
+                    aktif = true; kalan = 15;
+                    aciklama = "Siren tespit edildi: Model 'siren' dedi → siren";
+                } else if (Number(id) === aktifSensor) {
+                    o = demoOlcum();
+                    aktif = true; kalan = 15 - 3 * (asama - 2);
+                    aciklama = `Siren kesildi, koridor ${kalan} sn daha açık (${o.neden})`;
+                } else {
+                    o = demoOlcum();
+                    aciklama = `Normal akış: ${o.neden}`;
+                }
+                sonuc[id] = { sensor_id: Number(id), konum_yonu: KONUMLAR[id], aktif, tahliye_aktif: aktif ? 1 : 0,
+                              son_guncelleme: simdi(), ses_siddeti: o.ses_siddeti, baskin_frekans: o.baskin_frekans,
+                              tahmin: o.tahmin, kalan_sure: kalan, aciklama };
+            }
+            sonuc.__demo = true;
+            return sonuc;
+        }
+
+        // --- Canlı güncelleme ---
+        let oncekiDurum = {};
+        const gecmis = [];
+
+        // GitHub Pages'te (Google Sites'a gömülü hali de) API yok: hiç denemeden demo verisi kullan
+        const SADECE_DEMO = location.hostname.endsWith("github.io");
+
+        function canliGuncelle() {
+            (SADECE_DEMO ? Promise.reject() : fetch('api/durumlar'))
+                .then(res => { if (!res.ok) throw new Error(); return res.json(); })
+                .catch(demoDurum)
+                .then(durumlar => {
+                    sensorKatmani.eachLayer(function (layer) {
+                        const d = durumlar[String(layer.feature.properties.Sensor_No)];
+                        layer._aktif = !!(d && d.aktif);
+                        if (!layer._aktif) layer.setStyle({ fillColor: "#2f9e44", fillOpacity: 0.9 });
+                    });
+                    paneliCiz(durumlar);
+                });
+        }
+
+        // Tahliyedeki sensörler kırmızı yanıp söner
+        let yanik = true;
+        function yanipSon() {
+            yanik = !yanik;
+            sensorKatmani.eachLayer(function (layer) {
+                if (layer._aktif) layer.setStyle({ fillColor: "#e03131", fillOpacity: yanik ? 0.95 : 0.15 });
+            });
+        }
+
+        // --- Panel ---
+        function el(etiket, sinif, yazi) {
+            const e = document.createElement(etiket);
+            if (sinif) e.className = sinif;
+            if (yazi !== undefined) e.textContent = yazi;
+            return e;
+        }
+        function bicim(deger, fn) { return (deger === null || deger === undefined) ? "—" : fn(deger); }
+
+        function paneliCiz(durumlar) {
+            const demo = !!durumlar.__demo;
+            document.getElementById("mod").className = "mod " + (demo ? "demo" : "canli");
+            document.getElementById("mod-yazi").textContent =
+                (demo ? "Demo modu: örnek veri" : "Canlı: kavsak_durum.db") + " · " + new Date().toLocaleTimeString("tr-TR");
+
+            const kutu = document.getElementById("kartlar");
+            kutu.replaceChildren();
+            const idler = Object.keys(durumlar).filter(k => k !== "__demo").sort();
+            if (idler.length === 0) {
+                kutu.appendChild(el("p", "bos", "Veritabanında sensör yok. siren_test.py çalışıyor mu?"));
+            }
+            for (const id of idler) {
+                const d = durumlar[id];
+                const kart = el("div", "kart" + (d.aktif ? " aktif" : ""));
+                const ust = el("div", "kart-ust");
+                ust.appendChild(el("b", null, `Sensör ${id}` + (d.konum_yonu ? ` · ${d.konum_yonu}` : "")));
+                ust.appendChild(el("span", "rozet", d.aktif ? "TAHLİYE" : "NORMAL"));
+                kart.appendChild(ust);
+
+                const tablo = el("div", "degerler");
+                const satirlar = [
+                    ["Ses şiddeti", bicim(d.ses_siddeti, v => v.toFixed(3))],
+                    ["Baskın frekans", bicim(d.baskin_frekans, v => Math.round(v) + " Hz")],
+                    ["Model tahmini", bicim(d.tahmin, v => v)],
+                    ["Kalan tahliye", d.kalan_sure > 0 ? d.kalan_sure + " sn" : "—"],
+                    ["Son ölçüm", bicim(d.son_guncelleme, v => String(v).slice(11) || v)],
+                ];
+                for (const [ad, deger] of satirlar) {
+                    tablo.appendChild(el("span", null, ad));
+                    tablo.appendChild(el("span", null, deger));
+                }
+                kart.appendChild(tablo);
+                kart.appendChild(el("div", "aciklama", d.aciklama || "Ayrıntı yok (siren_test.py eski sürüm olabilir)"));
+                kutu.appendChild(kart);
+
+                // Durum değiştiyse geçmişe ekle (ilk yüklemede değil)
+                if (id in oncekiDurum && oncekiDurum[id] !== d.aktif) {
+                    gecmis.unshift({ zaman: new Date().toLocaleTimeString("tr-TR"), id, konum: d.konum_yonu,
+                                     aktif: d.aktif, aciklama: d.aciklama });
+                    gecmis.length = Math.min(gecmis.length, 12);
+                }
+                oncekiDurum[id] = d.aktif;
+            }
+            gecmisiCiz();
+        }
+
+        function gecmisiCiz() {
+            const liste = document.getElementById("gecmis");
+            if (gecmis.length === 0) return;
+            liste.replaceChildren();
+            for (const g of gecmis) {
+                const li = el("li");
+                li.appendChild(el("span", "zaman", g.zaman + " "));
+                li.appendChild(el("span", null, `Sensör ${g.id} → `));
+                li.appendChild(el("span", g.aktif ? "tahliye" : "normal", g.aktif ? "TAHLİYE" : "NORMAL"));
+                if (g.aciklama) {
+                    li.appendChild(el("br"));
+                    li.appendChild(el("span", "bos", g.aciklama));
+                }
+                liste.appendChild(li);
+            }
+        }
+    </script>
+</body>
+</html>
